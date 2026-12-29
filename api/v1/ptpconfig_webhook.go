@@ -17,6 +17,7 @@ limitations under the License.
 package v1
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -76,14 +77,16 @@ type Ptp4lConf struct {
 	sectionOrder []string
 }
 
+func ptp4lOptionKey(key string) string {
+	if key == "masterOnly" {
+		return "serverOnly"
+	}
+	return key
+}
+
 // GetOption retrieves an option value from a specific section
 func (p *Ptp4lConf) GetOption(section, key string) string {
-	if sec, ok := p.sections[section]; ok {
-		if val, ok := sec.options[key]; ok {
-			return val
-		}
-	}
-	return ""
+	return p.sections[section].options[ptp4lOptionKey(key)]
 }
 
 func (output *Ptp4lConf) PopulatePtp4lConf(config *string, ptp4lopts *string) error {
@@ -114,9 +117,8 @@ func (output *Ptp4lConf) PopulatePtp4lConf(config *string, ptp4lopts *string) er
 		} else if currentSection != "" {
 			split := strings.IndexByte(line, ' ')
 			if split > 0 {
-				section := output.sections[currentSection]
-				section.options[line[:split]] = strings.TrimSpace(line[split+1:])
-				output.sections[currentSection] = section
+				key := ptp4lOptionKey(line[:split])
+				output.sections[currentSection].options[key] = strings.TrimSpace(line[split+1:])
 			}
 		} else {
 			return errors.New("config option not in section")
@@ -507,17 +509,6 @@ func (v *ptpConfigValidator) ValidateDelete(ctx context.Context, obj runtime.Obj
 	return admission.Warnings{}, nil
 }
 
-func getInterfaces(input *Ptp4lConf, mode PtpRole) (interfaces []string) {
-	for _, index := range input.sectionOrder {
-		section := input.sections[index]
-		sectionName := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(index, "[", ""), "]", ""))
-		if strings.TrimSpace(section.options["masterOnly"]) == strconv.Itoa(int(mode)) {
-			interfaces = append(interfaces, strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(sectionName, "[", ""), "]", "")))
-		}
-	}
-	return interfaces
-}
-
 func GetInterfaces(config PtpConfig, mode PtpRole) (interfaces []string) {
 	if len(config.Spec.Profile) > 1 {
 		logrus.Warnf("More than one profile detected for ptpconfig %s", config.ObjectMeta.Name)
@@ -526,26 +517,27 @@ func GetInterfaces(config PtpConfig, mode PtpRole) (interfaces []string) {
 		logrus.Warnf("No profile detected for ptpconfig %s", config.ObjectMeta.Name)
 		return interfaces
 	}
+	profile := &config.Spec.Profile[0]
 	conf := &Ptp4lConf{}
-	var dummy *string
-	err := conf.PopulatePtp4lConf(config.Spec.Profile[0].Ptp4lConf, dummy)
-	if err != nil {
+	if err := conf.PopulatePtp4lConf(profile.Ptp4lConf, nil); err != nil {
 		logrus.Warnf("ptp4l conf parsing failed, err=%s", err)
 	}
 
-	interfaces = getInterfaces(conf, mode)
-	var finalInterfaces []string
-	for _, aIf := range interfaces {
-		if aIf == "global" {
-			if config.Spec.Profile[0].Interface != nil {
-				finalInterfaces = append(finalInterfaces, *config.Spec.Profile[0].Interface)
-			}
-		} else {
-			finalInterfaces = append(finalInterfaces, aIf)
+	// PtpRole maps to serverOnly: "1" for Master and "0" for Slave.
+	// A named interface uses its port setting, then [global], then the default "0".
+	// Without profile.Interface, only explicit per-port settings count.
+	want := strconv.Itoa(int(mode))
+	if iface := profile.Interface; iface != nil && *iface != "" {
+		role := conf.GetOption("["+*iface+"]", "serverOnly")
+		if cmp.Or(role, conf.GetOption("[global]", "serverOnly"), "0") == want {
+			return []string{*iface}
+		}
+		return nil
+	}
+	for _, section := range conf.sectionOrder {
+		if section != "[global]" && conf.GetOption(section, "serverOnly") == want {
+			interfaces = append(interfaces, strings.TrimSpace(strings.Trim(section, "[]")))
 		}
 	}
-	if len(interfaces) == 0 && mode == Slave && config.Spec.Profile[0].Interface != nil {
-		finalInterfaces = append(finalInterfaces, *config.Spec.Profile[0].Interface)
-	}
-	return finalInterfaces
+	return interfaces
 }

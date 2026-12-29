@@ -17,6 +17,50 @@ func TestGetInterfacesPreservesConfigOrder(t *testing.T) {
 	assert.Equal(t, []string{"ens3f1", "ens3f0"}, GetInterfaces(config, Slave))
 }
 
+func TestGetInterfacesRecognizesServerOnly(t *testing.T) {
+	ptp4lConf := "[global]\n[ens3f1]\nserverOnly 0\n[ens3f0]\nserverOnly 1"
+	config := PtpConfig{Spec: PtpConfigSpec{Profile: []PtpProfile{{Ptp4lConf: &ptp4lConf}}}}
+
+	assert.Equal(t, []string{"ens3f1"}, GetInterfaces(config, Slave))
+	assert.Equal(t, []string{"ens3f0"}, GetInterfaces(config, Master))
+}
+
+func TestGetInterfacesRolePrecedence(t *testing.T) {
+	iface := "eth0"
+	port := []string{iface}
+	tests := []struct {
+		name          string
+		iface         *string
+		conf          string
+		master, slave []string
+	}{
+		{"port overrides global 1", &iface, "[global]\nserverOnly 1\n[eth0]\nserverOnly 0", nil, port},
+		{"port overrides global 0", &iface, "[global]\nserverOnly 0\n[eth0]\nserverOnly 1", port, nil},
+		{"global only", &iface, "[global]\nserverOnly 1", port, nil},
+		{"matching roles return one port", &iface, "[global]\nserverOnly 0\n[eth0]\nmasterOnly 0", nil, port},
+		{"no role defaults to slave", &iface, "[global]\ndomainNumber 24", nil, port},
+		{"serverOnly last", nil, "[eth0]\nmasterOnly 1\nserverOnly 0", nil, port},
+		{"masterOnly last", nil, "[eth0]\nserverOnly 0\nmasterOnly 1", port, nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			profile := PtpProfile{Interface: tt.iface, Ptp4lConf: &tt.conf}
+			config := PtpConfig{Spec: PtpConfigSpec{Profile: []PtpProfile{profile}}}
+			assert.Equal(t, tt.master, GetInterfaces(config, Master))
+			assert.Equal(t, tt.slave, GetInterfaces(config, Slave))
+		})
+	}
+}
+
+func TestPtp4lConfRoleAliases(t *testing.T) {
+	raw := "[eth0]\nmasterOnly 1\nserverOnly 0"
+	var conf Ptp4lConf
+	assert.NoError(t, conf.PopulatePtp4lConf(&raw, nil))
+	assert.Equal(t, "0", conf.GetOption("[eth0]", "masterOnly"))
+	assert.Equal(t, "0", conf.GetOption("[eth0]", "serverOnly"))
+}
+
 func TestPtpConfigValidator_MinOffsetThresholdAccepted(t *testing.T) {
 	profileName := "test-profile"
 	ptpConfig := &PtpConfig{
